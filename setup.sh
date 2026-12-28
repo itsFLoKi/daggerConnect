@@ -340,29 +340,21 @@ ask_transport() {
             13|nova) TRANSPORT="nova"; break ;;
             14|tlsx|reality)
                 TRANSPORT="tlsx"
-                info "TLSX (TLS 1.3 Stealth): no domain or SSL certificate required (v5.2.0+)."
+                info "TLSX: no domain or SSL certificate required."
                 break ;;
             *) warn "Please enter 1-14 or transport name." ;;
         esac
     done
     case "$TRANSPORT" in
         tcp|ws|wss|http|https|xhttp|xhttps|tlsx)
-            info "Automatic silent TCP-Desync fallback is built in (v5.2.0+)." ;;
+            info "If this does not stay connected on your route, use quantum, nova or tun instead." ;;
     esac
 }
 
 select_transport_release() {
-    CHANNEL="release"; VERSION="latest"
-    local min="$TRANSPORT_MIN_VERSION"
-    case "$TRANSPORT" in
-        tlsx) min="v5.2.0" ;;
-        nova|quantum|quantum+) info "${TRANSPORT}: the same version (${min}+) is needed on BOTH endpoints." ;;
-    esac
-    if [ "${DIRECTION:-reverse}" = "direct" ]; then
-        min="v5.2.0"
-    fi
-    ask_version "$1" "$min" "$min"
-    info "Version : ${VERSION} (${CHANNEL})"
+    CHANNEL="release"
+    VERSION="latest"
+    info "Core    : latest (auto)"
 }
 
 version_at_least() {
@@ -1551,9 +1543,9 @@ quantum_profile_yaml() {
 ask_quantum_settings() {
     echo ""
     echo -e "  ${BOLD}Quantum Mode${NC}"
-    echo "    1) auto  (recommended: auto XDP/TPACKET/pcap + smart fallback)"
-    echo "    2) btr   (Burst-Turbo: fastest recovery & high-BDP bursts)"
-    echo "    3) drc   (Direct Raw Camouflage: eBPF mimic + rotating TCP flags)"
+    echo "    1) auto  (recommended)"
+    echo "    2) btr   (faster speed)"
+    echo "    3) drc   (higher stealth)"
     echo ""
     while true; do
         ask QM_MODE_CHOICE "Mode (auto/btr/drc)" "auto"
@@ -1582,9 +1574,9 @@ ask_direction() {
         tun|xhttp|xhttps) return 0 ;;
     esac
     echo ""
-    echo -e "  ${BOLD}Connection Direction${NC}  ${DIM}(must match BOTH servers)${NC}"
-    echo "    1) reverse  (default: Client dials Server)"
-    echo "    2) direct   (v5.2.0+: Server dials Client directly)"
+    echo -e "  ${BOLD}Direction${NC}  ${DIM}(match both servers)${NC}"
+    echo "    1) reverse  (default: Client -> Server)"
+    echo "    2) direct   (Server -> Client)"
     echo ""
     while true; do
         ask DIR_CHOICE "Direction (reverse/direct)" "1"
@@ -3062,6 +3054,17 @@ SyslogIdentifier=DaggerConnect
 [Install]
 WantedBy=multi-user.target
 EOF
+    # Clear any stale drop-in override that pinned an older DC_VERSION so latest is always used
+    local dropin_dir="${SERVICE_FILE}.d"
+    if [ -d "$dropin_dir" ]; then
+        local stale_dropin
+        for stale_dropin in "$dropin_dir"/*.conf; do
+            [ -f "$stale_dropin" ] || continue
+            if grep -q 'DC_VERSION=' "$stale_dropin" 2>/dev/null; then
+                mv -f "$stale_dropin" "${stale_dropin}.disabled" 2>/dev/null || rm -f "$stale_dropin"
+            fi
+        done
+    fi
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
     ok "Service installed: ${SERVICE_NAME}"
@@ -3304,7 +3307,7 @@ install_server() {
         fi
     fi
     if [ "$TRANSPORT" = "tlsx" ]; then
-        echo -e "  Decoy SNI : ${BOLD}${TLSX_SNI:-www.microsoft.com}${NC}  ${DIM}(TLS 1.3 Stealth — no cert required)${NC}"
+        echo -e "  Decoy SNI : ${BOLD}${TLSX_SNI:-www.microsoft.com}${NC}"
     fi
     if [ "${DIRECTION:-reverse}" = "direct" ]; then
         echo -e "  Direction : ${BOLD}direct${NC}  -> ${BOLD}${DIRECT_TARGET_ADDR}${NC}"
@@ -3544,7 +3547,7 @@ install_client() {
         fi
     fi
     if [ "$TRANSPORT" = "tlsx" ]; then
-        echo -e "  Decoy SNI : ${BOLD}${TLSX_SNI:-www.microsoft.com}${NC}  ${DIM}(TLS 1.3 Stealth)${NC}"
+        echo -e "  Decoy SNI : ${BOLD}${TLSX_SNI:-www.microsoft.com}${NC}"
     fi
     if [ "${DIRECTION:-reverse}" = "direct" ]; then
         echo -e "  Direction : ${BOLD}direct${NC}  ${DIM}(listening on 0.0.0.0:${SERVER_PORT} for server dials)${NC}"
@@ -3893,12 +3896,14 @@ linktest_run_core() {
         sleep 0.3
         if [ "$rc" -ne 0 ] && grep -q "flag provided but not defined" "$log"; then
             echo ""
-            warn "The core version the launcher fetched does not include Link Test."
             if [ "$attempt" -eq 1 ]; then
-                info "Pick ${TRANSPORT_MIN_VERSION} or newer."
-                ask_version "$role" "$TRANSPORT_MIN_VERSION" "$TRANSPORT_MIN_VERSION"
+                warn "Updating launcher to fetch the latest core..."
+                CHANNEL="release"
+                VERSION="latest"
+                download_latest_launcher || true
                 continue
             fi
+            warn "The core version the launcher fetched does not include Link Test."
         fi
         break
     done
@@ -3963,21 +3968,19 @@ linktest_probe() {
     local rc=$?
     if [ "$rc" -eq 0 ]; then
         echo ""
-        info "To use the result: run Install Server and Install Client and choose the transport"
-        info "under RECOMMENDED on BOTH servers (same transport and profile on each)."
+        info "Pick the transport that matches your use case on BOTH servers."
     fi
     return "$rc"
 }
 
 linktest_menu() {
-    hr "Tester (LinkTest v5.2)"
-    info "Tests TCP, TLS, TLSX, WS, WSS, UDP, MTU, Raw IP & Direct vs Reverse between two servers."
-    info "Outputs Category Rankings (Speed/Stability/Ping/Heavy/Backup), Direction & Multi-Path Plan."
-    info "Run Server side first, then Client side on the other server (using matching PSK & Profile ID)."
+    hr "Tester"
+    info "Find the best transport and direction between two of YOUR servers."
+    info "Run Server first, then Client on the other server (same PSK and Profile ID)."
     echo ""
-    echo "    1) Server   (this server waits for the test; its IP is detected)"
-    echo "    2) Client   (this server runs the test against the Server)"
-    echo "    3) View last LinkTest report"
+    echo "    1) Server   (waits for test)"
+    echo "    2) Client   (runs test against Server)"
+    echo "    3) Last report"
     echo "    0) Back"
     echo ""
     local c peer mode
@@ -3991,8 +3994,8 @@ linktest_menu() {
                 warn "Enter an IPv4 address such as 203.0.113.10."
             done
             echo ""
-            echo "    1) Quick test  (about 1 minute)"
-            echo "    2) Full test   (about 2-3 minutes, more accurate speeds & Direct/Reverse split)"
+            echo "    1) Quick test  (~1 min)"
+            echo "    2) Full test   (~2-3 min, more accurate)"
             echo ""
             ask mode "Choice" "2"
             if [ "$mode" = "1" ]; then linktest_probe "$peer" quick; else linktest_probe "$peer"; fi ;;
