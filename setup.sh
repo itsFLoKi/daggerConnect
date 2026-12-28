@@ -37,7 +37,7 @@ XHTTP_PEER_IP=""
 XHTTP_PUBLIC_IP=""
 XHTTP_CDN_POOL="6"
 XHTTP_UP_MAX_BYTES="65536"
-XHTTP_BUFFER_BYTES="32768"
+XHTTP_BUFFER_BYTES="131072"
 XHTTP_PROBE_MS="8000"
 XHTTP_SOCKET_BUF_BYTES="131072"
 CHANNEL=""
@@ -309,7 +309,11 @@ ask_transport() {
     echo -e "  ${BOLD}Transport${NC}"
     local index=1 name
     QM_PROFILE=""
-    for name in tcp ws wss http https quantum quantum+ tun xhttp xhttps dc6 quantum-gaming nova; do
+    QM_MODE="auto"
+    TLSX_SNI="www.microsoft.com"
+    DIRECTION="reverse"
+    DIRECT_TARGET_ADDR=""
+    for name in tcp ws wss http https quantum quantum+ tun xhttp xhttps dc6 quantum-gaming nova tlsx; do
         printf '   %2d) %s
 ' "$index" "$name"
         index=$((index + 1))
@@ -334,12 +338,16 @@ ask_transport() {
                 info "Quantum Gaming is Quantum with quantum.profile=gaming. Use it on BOTH endpoints."
                 break ;;
             13|nova) TRANSPORT="nova"; break ;;
-            *) warn "Please enter 1-13 or transport name." ;;
+            14|tlsx|reality)
+                TRANSPORT="tlsx"
+                info "TLSX (TLS 1.3 Stealth): no domain or SSL certificate required (v5.2.0+)."
+                break ;;
+            *) warn "Please enter 1-14 or transport name." ;;
         esac
     done
     case "$TRANSPORT" in
-        tcp|ws|wss|http|https|xhttp|xhttps)
-            info "If this does not stay connected on your route, use quantum, nova or tun instead." ;;
+        tcp|ws|wss|http|https|xhttp|xhttps|tlsx)
+            info "Automatic silent TCP-Desync fallback is built in (v5.2.0+)." ;;
     esac
 }
 
@@ -347,8 +355,12 @@ select_transport_release() {
     CHANNEL="release"; VERSION="latest"
     local min="$TRANSPORT_MIN_VERSION"
     case "$TRANSPORT" in
+        tlsx) min="v5.2.0" ;;
         nova|quantum|quantum+) info "${TRANSPORT}: the same version (${min}+) is needed on BOTH endpoints." ;;
     esac
+    if [ "${DIRECTION:-reverse}" = "direct" ]; then
+        min="v5.2.0"
+    fi
     ask_version "$1" "$min" "$min"
     info "Version : ${VERSION} (${CHANNEL})"
 }
@@ -1178,6 +1190,15 @@ switch_channel() {
     set_unit_env DC_CHANNEL "$new_channel"
     set_unit_env DC_VERSION "$new_version"
 
+    # Remove stale stability drop-in overrides that hardcoded an older DC_VERSION
+    # via ExecStart=/usr/bin/env ..., otherwise systemd ignores unit env changes.
+    local stale_dropin
+    for stale_dropin in "/etc/systemd/system/${PICKED_SVC}.d"/90-dagger-stability-*.conf; do
+        [ -f "$stale_dropin" ] || continue
+        mv -f "$stale_dropin" "${stale_dropin}.disabled" 2>/dev/null || rm -f "$stale_dropin"
+        info "Disabled stale version override: $(basename "$stale_dropin")"
+    done
+
     if grep -q '^RestartSec=' "$svc_file" 2>/dev/null; then
         sed -i 's/^RestartSec=.*/RestartSec=10/' "$svc_file"
     else
@@ -1309,6 +1330,8 @@ build_ports_yaml() {
 
 SOCKS5_ENABLED="false"
 SOCKS5_BIND=""
+SOCKS5_USERNAME=""
+SOCKS5_PASSWORD=""
 
 CLIENT_CONN_POOL="6"
 
@@ -1411,14 +1434,47 @@ show_virtual_ip_summary() {
     echo -e "  Virtual IP: ${BOLD}${VIP_LOCAL}${NC}  other end ${BOLD}${VIP_PEER}${NC}  ${DIM}(device ${VIP_NAME}; set the mirrored pair there)${NC}"
 }
 
+socks5_escape_quoted() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
 ask_socks5() {
     echo ""
     echo -e "  ${BOLD}Standalone SOCKS5 Proxy:${NC}"
     echo ""
+    SOCKS5_USERNAME=""
+    SOCKS5_PASSWORD=""
     ask SOCKS5_CHOICE "Enable SOCKS5 proxy? (y/n)" "n"
     if [ "$SOCKS5_CHOICE" = "y" ] || [ "$SOCKS5_CHOICE" = "Y" ]; then
         SOCKS5_ENABLED="true"
-        ask SOCKS5_BIND "SOCKS5 bind address  (keep on 127.0.0.1 unless you add auth)" "127.0.0.1:6060"
+        ask SOCKS5_BIND "SOCKS5 bind address  (e.g. 127.0.0.1:6060 or 0.0.0.0:6060 with auth)" "127.0.0.1:6060"
+        local auth_default="n"
+        case "$SOCKS5_BIND" in
+            127.0.0.1:*|"[::1]":*|localhost:*) auth_default="n" ;;
+            *) auth_default="y" ;;
+        esac
+        ask SOCKS5_AUTH_CHOICE "Enable SOCKS5 username/password authentication? (y/n)" "$auth_default"
+        if [ "$SOCKS5_AUTH_CHOICE" = "y" ] || [ "$SOCKS5_AUTH_CHOICE" = "Y" ]; then
+            while true; do
+                ask SOCKS5_USERNAME "SOCKS5 username (1-255 chars)" "dagger"
+                if [ -n "$SOCKS5_USERNAME" ] && [ "${#SOCKS5_USERNAME}" -le 255 ]; then
+                    break
+                fi
+                warn "Username must be between 1 and 255 characters."
+            done
+            local gen_pass=""
+            gen_pass=$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16 || true)
+            while true; do
+                ask SOCKS5_PASSWORD "SOCKS5 password (1-255 chars)" "${gen_pass:-daggerpass123}"
+                if [ -n "$SOCKS5_PASSWORD" ] && [ "${#SOCKS5_PASSWORD}" -le 255 ]; then
+                    break
+                fi
+                warn "Password must be between 1 and 255 characters."
+            done
+        fi
     else
         SOCKS5_ENABLED="false"
         SOCKS5_BIND=""
@@ -1469,28 +1525,113 @@ ask_tun_encapsulation() {
 }
 
 quantum_profile_json() {
-    if [ "${QM_PROFILE:-}" = gaming ]; then
-        printf ',\n    "profile": "gaming"'
+    local out=""
+    if [ -n "${QM_MODE:-}" ]; then
+        out+=$(printf ',\n    "mode": "%s"' "$QM_MODE")
     fi
+    if [ "${QM_PROFILE:-}" = gaming ]; then
+        out+=$(printf ',\n    "profile": "gaming"')
+    fi
+    printf '%s' "$out"
     return 0
 }
 
 quantum_profile_yaml() {
-    if [ "${QM_PROFILE:-}" = gaming ]; then
-        printf '\n  profile: gaming'
+    local out=""
+    if [ -n "${QM_MODE:-}" ]; then
+        out+=$(printf '\n  mode: %s' "$QM_MODE")
     fi
+    if [ "${QM_PROFILE:-}" = gaming ]; then
+        out+=$(printf '\n  profile: gaming')
+    fi
+    printf '%s' "$out"
     return 0
 }
 
 ask_quantum_settings() {
+    echo ""
+    echo -e "  ${BOLD}Quantum Mode${NC}"
+    echo "    1) auto  (recommended: auto XDP/TPACKET/pcap + smart fallback)"
+    echo "    2) btr   (Burst-Turbo: fastest recovery & high-BDP bursts)"
+    echo "    3) drc   (Direct Raw Camouflage: eBPF mimic + rotating TCP flags)"
+    echo ""
+    while true; do
+        ask QM_MODE_CHOICE "Mode (auto/btr/drc)" "auto"
+        case "${QM_MODE_CHOICE,,}" in
+            1|auto|"") QM_MODE="auto"; break ;;
+            2|btr)     QM_MODE="btr";  break ;;
+            3|drc)     QM_MODE="drc";  break ;;
+            *) warn "Choose 1 (auto), 2 (btr) or 3 (drc)." ;;
+        esac
+    done
     ask_num_range QM_MTU "MTU" 1350 512 9000
     while true; do
-        ask QM_BLOCK "Header cipher (salsa20/aes/none; match both ends)" salsa20
+        ask QM_BLOCK "Header cipher (aes/salsa20/none; match both ends)" aes
         case "$QM_BLOCK" in
             aes|salsa20|none) break ;;
             *) warn "Choose aes, salsa20 or none." ;;
         esac
     done
+}
+
+ask_direction() {
+    local role="$1"
+    DIRECTION="reverse"
+    DIRECT_TARGET_ADDR=""
+    case "$TRANSPORT" in
+        tun|xhttp|xhttps) return 0 ;;
+    esac
+    echo ""
+    echo -e "  ${BOLD}Connection Direction${NC}  ${DIM}(must match BOTH servers)${NC}"
+    echo "    1) reverse  (default: Client dials Server)"
+    echo "    2) direct   (v5.2.0+: Server dials Client directly)"
+    echo ""
+    while true; do
+        ask DIR_CHOICE "Direction (reverse/direct)" "1"
+        case "${DIR_CHOICE,,}" in
+            1|reverse|"") DIRECTION="reverse"; break ;;
+            2|direct)     DIRECTION="direct";  break ;;
+            *) warn "Choose 1 (reverse) or 2 (direct)." ;;
+        esac
+    done
+    if [ "$DIRECTION" = "direct" ] && [ "$role" = "server" ]; then
+        while true; do
+            ask DIRECT_TARGET_ADDR "Client public IPv4:port (server dials this address)" ""
+            local dip="${DIRECT_TARGET_ADDR%%:*}" dport="${DIRECT_TARGET_ADDR##*:}"
+            if validate_ip "$dip" && [[ "$dport" =~ ^[0-9]{1,5}$ ]] && [ "$dip" != "$dport" ] && [ "$dport" -ge 1 ] && [ "$dport" -le 65535 ]; then
+                PORT="$((10#$dport))"
+                break
+            fi
+            warn "Enter Client IPv4:port, e.g. 203.0.113.20:8443."
+        done
+    fi
+}
+
+apply_direction_config() {
+    [ "${DIRECTION:-reverse}" = "direct" ] || return 0
+    python3 - "$CONFIG" "$1" "${DIRECT_TARGET_ADDR:-}" "${PORT:-8443}" "${SERVER_PORT:-8443}" <<'PY'
+import json, os, sys
+path, role, target_addr, srv_port, cli_port = sys.argv[1:]
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+doc["direction"] = "direct"
+if role == "server":
+    for lst in doc.get("listeners", []):
+        lst["direction"] = "direct"
+        if target_addr:
+            lst["target_addr"] = target_addr
+        lst.setdefault("connection_pool", 6)
+else:
+    lp = cli_port or srv_port or "8443"
+    for p in doc.get("paths", []):
+        p["direction"] = "direct"
+        p["listen_addr"] = f"0.0.0.0:{lp}"
+tmp = path + ".dir"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
 }
 
 ask_server_endpoint() {
@@ -1528,19 +1669,39 @@ ask_tun_liveness() {
 }
 
 build_socks5_json() {
-    printf '  "socks5": {
+    if [ "$SOCKS5_ENABLED" = "true" ] && [ -n "$SOCKS5_USERNAME" ] && [ -n "$SOCKS5_PASSWORD" ]; then
+        printf '  "socks5": {
+    "enabled": %s,
+    "bind": "%s",
+    "username": "%s",
+    "password": "%s"
+  },
+' "$SOCKS5_ENABLED" "$(socks5_escape_quoted "$SOCKS5_BIND")" "$(socks5_escape_quoted "$SOCKS5_USERNAME")" "$(socks5_escape_quoted "$SOCKS5_PASSWORD")"
+    else
+        printf '  "socks5": {
     "enabled": %s,
     "bind": "%s"
   },
-' "$SOCKS5_ENABLED" "$SOCKS5_BIND"
+' "$SOCKS5_ENABLED" "$(socks5_escape_quoted "$SOCKS5_BIND")"
+    fi
 }
 
 build_socks5_yaml() {
-    printf "socks5:
+    if [ "$SOCKS5_ENABLED" = "true" ] && [ -n "$SOCKS5_USERNAME" ] && [ -n "$SOCKS5_PASSWORD" ]; then
+        printf "socks5:
+  enabled: %s
+  bind: \"%s\"
+  username: \"%s\"
+  password: \"%s\"
+
+" "$SOCKS5_ENABLED" "$(socks5_escape_quoted "$SOCKS5_BIND")" "$(socks5_escape_quoted "$SOCKS5_USERNAME")" "$(socks5_escape_quoted "$SOCKS5_PASSWORD")"
+    else
+        printf "socks5:
   enabled: %s
   bind: \"%s\"
 
-" "$SOCKS5_ENABLED" "$SOCKS5_BIND"
+" "$SOCKS5_ENABLED" "$(socks5_escape_quoted "$SOCKS5_BIND")"
+    fi
 }
 
 build_dc_json() {
@@ -1678,6 +1839,29 @@ PY
 
 write_server_config_nova() { write_server_config_tcp "$@" && finalize_nova_config; }
 write_client_config_nova() { write_client_config_tcp "$@" && finalize_nova_config; }
+
+finalize_tlsx_config() {
+    python3 - "$CONFIG" "$CONFIG_FMT" "${TLSX_SNI:-www.microsoft.com}" <<'PY'
+import json, re, sys
+file, fmt, sni = sys.argv[1:]
+text = open(file, encoding="utf-8").read()
+if fmt == "json":
+    data = json.loads(text)
+    data["transport"] = "tlsx"
+    for entry in data.get("listeners", []) + data.get("paths", []):
+        entry["transport"] = "tlsx"
+    if sni:
+        data["http_settings"] = {"fake_domain": sni}
+    text = json.dumps(data, indent=2) + "\n"
+else:
+    text = re.sub(r'(?m)^(\s*(?:- )?transport:)\s*"?tcp"?\s*$', r'\1 tlsx', text)
+with open(file, "w", encoding="utf-8") as out:
+    out.write(text)
+PY
+}
+
+write_server_config_tlsx() { write_server_config_tcp "$@" && finalize_tlsx_config; }
+write_client_config_tlsx() { write_client_config_tcp "$@" && finalize_tlsx_config; }
 
 write_client_config_tcp() {
     local server_ip="$1" server_port="$2" psk="$3"
@@ -2949,6 +3133,7 @@ install_server() {
     echo ""
 
     ask_transport
+    ask_direction server
     select_transport_release server || return 1
     echo ""
 
@@ -2956,6 +3141,9 @@ install_server() {
         PORT="8443"
     elif [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
         :
+    elif [ "$DIRECTION" = "direct" ]; then
+        info "Direct target : ${DIRECT_TARGET_ADDR}"
+        echo ""
     else
         ask_num_range PORT "Listen port" 8443 1 65535
         echo ""
@@ -2994,6 +3182,10 @@ install_server() {
             ;;
         quantum)
             ask_quantum_settings
+            echo ""
+            ;;
+        tlsx)
+            ask TLSX_SNI "Decoy SNI hostname (no SSL cert needed)" "www.microsoft.com"
             echo ""
             ;;
         tun)
@@ -3047,6 +3239,7 @@ install_server() {
     case "$TRANSPORT" in
         dc6)     write_server_config_dc6 "$PORT" "$PSK" "$DC6_IPV6" "${PORTS[@]}" ;;
         nova)    write_server_config_nova "$PORT" "$PSK" "${PORTS[@]}" || return 1 ;;
+        tlsx)    write_server_config_tlsx "$PORT" "$PSK" "${PORTS[@]}" || return 1 ;;
         tcp)     write_server_config_tcp     "$PORT" "$PSK" "${PORTS[@]}" ;;
         ws)      write_server_config_ws      "$PORT" "$PSK" "$WS_PATH" "${PORTS[@]}" ;;
         wss)     write_server_config_wss     "$PORT" "$PSK" "$WS_PATH" "$CERT_FILE" "$KEY_FILE" "${PORTS[@]}" ;;
@@ -3063,6 +3256,7 @@ install_server() {
         tun)     write_server_config_tun     "$PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" "${PORTS[@]}" ;;
     esac
     config_write_end
+    apply_direction_config server
     apply_virtual_ip
     chmod 0600 "$CONFIG"
     ok "Config written: ${CONFIG}"
@@ -3102,11 +3296,18 @@ install_server() {
     fi
     if [ "$TRANSPORT" = "quantum" ]; then
         echo -e "  Interface : ${BOLD}auto-detect${NC}"
+        echo -e "  Mode      : ${BOLD}${QM_MODE:-auto}${NC}"
         echo -e "  MTU       : ${BOLD}${QM_MTU}${NC}"
         echo -e "  Block     : ${BOLD}${QM_BLOCK}${NC}"
         if [ "${QM_PROFILE:-}" = gaming ]; then
             echo -e "  Profile   : ${BOLD}gaming${NC}  ${DIM}(set it on both endpoints)${NC}"
         fi
+    fi
+    if [ "$TRANSPORT" = "tlsx" ]; then
+        echo -e "  Decoy SNI : ${BOLD}${TLSX_SNI:-www.microsoft.com}${NC}  ${DIM}(TLS 1.3 Stealth — no cert required)${NC}"
+    fi
+    if [ "${DIRECTION:-reverse}" = "direct" ]; then
+        echo -e "  Direction : ${BOLD}direct${NC}  -> ${BOLD}${DIRECT_TARGET_ADDR}${NC}"
     fi
     show_firewall_note "$PORT"
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
@@ -3135,6 +3336,9 @@ install_server() {
     fi
     if [ "$SOCKS5_ENABLED" = "true" ]; then
         echo -e "  SOCKS5    : ${BOLD}${SOCKS5_BIND}${NC}"
+        if [ -n "$SOCKS5_USERNAME" ] && [ -n "$SOCKS5_PASSWORD" ]; then
+            echo -e "  SOCKS5Auth: ${BOLD}${SOCKS5_USERNAME}${NC} (password set)"
+        fi
     fi
     show_virtual_ip_summary
     echo -e "  Config    : ${BOLD}${CONFIG}${NC}"
@@ -3155,6 +3359,7 @@ install_client() {
     echo ""
 
     ask_transport
+    ask_direction client
     select_transport_release client || return 1
     echo ""
 
@@ -3230,6 +3435,10 @@ install_client() {
             ask_quantum_settings
             echo ""
             ;;
+        tlsx)
+            ask TLSX_SNI "Decoy SNI hostname (must match server)" "www.microsoft.com"
+            echo ""
+            ;;
         tun)
             ask_tun_encapsulation
             echo ""
@@ -3275,6 +3484,7 @@ install_client() {
     case "$TRANSPORT" in
         dc6)     write_client_config_dc6 "$SERVER_IP" "$SERVER_PORT" "$PSK" "$DC6_IPV6" ;;
         nova)    write_client_config_nova "$SERVER_IP" "$SERVER_PORT" "$PSK" || return 1 ;;
+        tlsx)    write_client_config_tlsx "$SERVER_IP" "$SERVER_PORT" "$PSK" || return 1 ;;
         tcp)     write_client_config_tcp     "$SERVER_IP" "$SERVER_PORT" "$PSK" ;;
         ws)      write_client_config_ws      "$SERVER_IP" "$SERVER_PORT" "$PSK" "$WS_PATH" ;;
         wss)     write_client_config_wss     "$SERVER_IP" "$SERVER_PORT" "$PSK" "$WS_PATH" ;;
@@ -3291,6 +3501,7 @@ install_client() {
         tun)     write_client_config_tun     "$SERVER_PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" ;;
     esac
     config_write_end
+    apply_direction_config client
     apply_virtual_ip
     chmod 0600 "$CONFIG"
     ok "Config written: ${CONFIG}"
@@ -3325,11 +3536,18 @@ install_client() {
     fi
     if [ "$TRANSPORT" = "quantum" ]; then
         echo -e "  Interface : ${BOLD}auto-detect${NC}"
+        echo -e "  Mode      : ${BOLD}${QM_MODE:-auto}${NC}"
         echo -e "  MTU       : ${BOLD}${QM_MTU}${NC}"
         echo -e "  Block     : ${BOLD}${QM_BLOCK}${NC}"
         if [ "${QM_PROFILE:-}" = gaming ]; then
             echo -e "  Profile   : ${BOLD}gaming${NC}  ${DIM}(set it on both endpoints)${NC}"
         fi
+    fi
+    if [ "$TRANSPORT" = "tlsx" ]; then
+        echo -e "  Decoy SNI : ${BOLD}${TLSX_SNI:-www.microsoft.com}${NC}  ${DIM}(TLS 1.3 Stealth)${NC}"
+    fi
+    if [ "${DIRECTION:-reverse}" = "direct" ]; then
+        echo -e "  Direction : ${BOLD}direct${NC}  ${DIM}(listening on 0.0.0.0:${SERVER_PORT} for server dials)${NC}"
     fi
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
         echo -e "  URL path  : ${BOLD}${XHTTP_PATH}${NC}"
@@ -3752,13 +3970,14 @@ linktest_probe() {
 }
 
 linktest_menu() {
-    hr "Tester"
-    info "Find out which tunnel works best between two of YOUR servers."
-    info "Run the Server side first, then the Client side on the other server."
-    info "Both sides use the PSK and profile ID of the tunnel you plan to build."
+    hr "Tester (LinkTest v5.2)"
+    info "Tests TCP, TLS, TLSX, WS, WSS, UDP, MTU, Raw IP & Direct vs Reverse between two servers."
+    info "Outputs Category Rankings (Speed/Stability/Ping/Heavy/Backup), Direction & Multi-Path Plan."
+    info "Run Server side first, then Client side on the other server (using matching PSK & Profile ID)."
     echo ""
     echo "    1) Server   (this server waits for the test; its IP is detected)"
     echo "    2) Client   (this server runs the test against the Server)"
+    echo "    3) View last LinkTest report"
     echo "    0) Back"
     echo ""
     local c peer mode
@@ -3773,10 +3992,17 @@ linktest_menu() {
             done
             echo ""
             echo "    1) Quick test  (about 1 minute)"
-            echo "    2) Full test   (about 2-3 minutes, more accurate speeds)"
+            echo "    2) Full test   (about 2-3 minutes, more accurate speeds & Direct/Reverse split)"
             echo ""
             ask mode "Choice" "2"
             if [ "$mode" = "1" ]; then linktest_probe "$peer" quick; else linktest_probe "$peer"; fi ;;
+        3)
+            if [ -f /var/tmp/dc-beta432-linktest-last.txt ]; then
+                echo ""
+                cat /var/tmp/dc-beta432-linktest-last.txt
+            else
+                warn "No previous LinkTest report found on this server yet."
+            fi ;;
         0|"") return 0 ;;
         *) warn "Invalid choice: ${c}" ;;
     esac
@@ -3784,7 +4010,7 @@ linktest_menu() {
 
 show_banner() {
     echo ""
-    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer v5${NC}  -  @DaggerConnect"
+    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer v5.2${NC}  -  @DaggerConnect"
     echo ""
 }
 
