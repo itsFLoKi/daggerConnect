@@ -1626,6 +1626,149 @@ os.replace(tmp, path)
 PY
 }
 
+MP_MODE="off"
+MP_BACKUP=""
+MP_PORT=""
+
+ask_multipath() {
+    local role="$1" base_port="${2:-8443}"
+    MP_MODE="off"
+    MP_BACKUP=""
+    MP_PORT=""
+    case "$TRANSPORT" in
+        tun|dc6|xhttp|xhttps) return 0 ;;
+    esac
+    echo ""
+    echo -e "  ${BOLD}Multi-Path / Failover${NC}  ${DIM}(optional — match both servers)${NC}"
+    echo "    1) Single path       (default)"
+    echo "    2) Failover          (auto switch to backup if primary drops)"
+    echo "    3) Active / Active   (use both paths together)"
+    echo "    4) Load Balance      (split traffic by path quality)"
+    echo "    5) Bonding           (combine both paths)"
+    echo ""
+    local mc bc def_p2
+    while true; do
+        ask mc "Mode" "1"
+        case "${mc,,}" in
+            1|single|off|"") MP_MODE="off"; return 0 ;;
+            2|failover|active_backup) MP_MODE="active_backup"; break ;;
+            3|active_active)          MP_MODE="active_active"; break ;;
+            4|load_balance)           MP_MODE="load_balance"; break ;;
+            5|bonding)                MP_MODE="bonding"; break ;;
+            *) warn "Choose 1 to 5." ;;
+        esac
+    done
+    echo ""
+    echo -e "  ${BOLD}Backup transport${NC}"
+    echo "    1) tlsx"
+    echo "    2) quantum"
+    echo "    3) nova"
+    echo "    4) tcp"
+    echo "    5) ws"
+    echo "    6) http"
+    echo "    7) xhttp"
+    echo ""
+    while true; do
+        ask bc "Backup transport" "1"
+        case "${bc,,}" in
+            1|tlsx)    MP_BACKUP="tlsx"; break ;;
+            2|quantum) MP_BACKUP="quantum"; break ;;
+            3|nova)    MP_BACKUP="nova"; break ;;
+            4|tcp)     MP_BACKUP="tcp"; break ;;
+            5|ws)      MP_BACKUP="ws"; break ;;
+            6|http)    MP_BACKUP="http"; break ;;
+            7|xhttp)   MP_BACKUP="xhttp"; break ;;
+            *) warn "Choose 1 to 7." ;;
+        esac
+    done
+    def_p2=$((base_port + 1000))
+    [ "$def_p2" -gt 58000 ] && def_p2=$((base_port - 1000))
+    [ "$def_p2" -lt 2000 ] && def_p2=9443
+    while true; do
+        ask_num_range MP_PORT "Backup transport port" "$def_p2" 1 65535
+        [ "$MP_PORT" != "$base_port" ] && break
+        warn "Backup port must be different from primary port (${base_port})."
+    done
+    info "Multi-Path : ${MP_MODE} (backup: ${MP_BACKUP} :${MP_PORT})"
+}
+
+apply_multipath_config() {
+    local role="$1"
+    [ "${MP_MODE:-off}" != "off" ] || return 0
+    [ -n "${MP_BACKUP:-}" ] && [ -n "${MP_PORT:-}" ] || return 0
+    python3 - "$CONFIG" "$role" "$MP_MODE" "$MP_BACKUP" "$MP_PORT" "${SERVER_IP:-}" "${DIRECT_TARGET_ADDR:-}" <<'PY'
+import json, os, sys
+path, role, mp_mode, mp_bk, mp_port_s, srv_ip, direct_target = sys.argv[1:]
+mp_port = int(mp_port_s)
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+if mp_bk == "quantum" and "quantum" not in doc:
+    doc["quantum"] = {"mode": "auto", "mtu": 1350, "block": "aes"}
+elif mp_bk == "tlsx" and "http_settings" not in doc:
+    doc["http_settings"] = {"fake_domain": "www.microsoft.com"}
+elif mp_bk == "ws" and "ws_settings" not in doc:
+    doc["ws_settings"] = {"path": "/ws"}
+elif mp_bk == "http" and "http_settings" not in doc:
+    doc["http_settings"] = {"fake_domain": "www.google.com", "path": "/search"}
+elif mp_bk == "xhttp" and "xhttp" not in doc:
+    doc["xhttp"] = {"mode": "packet-up", "path": "/"}
+
+if role == "server":
+    l0 = doc["listeners"][0]
+    tr1 = l0.get("transport", doc.get("transport", "tcp"))
+    l0["id"] = "path1"
+    l0["priority"] = 1
+    l0["weight"] = 100
+    l0["failover_group"] = "mp1"
+    l1 = {"id": "path2", "addr": f"0.0.0.0:{mp_port}", "transport": mp_bk,
+          "priority": 2, "weight": 100, "failover_group": "mp1"}
+    if l0.get("direction") == "direct":
+        l1["direction"] = "direct"
+        if direct_target and ":" in direct_target:
+            dip = direct_target.rsplit(":", 1)[0]
+            l1["target_addr"] = f"{dip}:{mp_port}"
+        l1["connection_pool"] = l0.get("connection_pool", 6)
+    doc["listeners"].append(l1)
+    e1_addr, e2_addr = l0["addr"], l1["addr"]
+else:
+    p0 = doc["paths"][0]
+    tr1 = p0.get("transport", doc.get("transport", "tcp"))
+    p0["id"] = "path1"
+    p0["priority"] = 1
+    p0["weight"] = 100
+    p0["role"] = "primary"
+    host = srv_ip or p0.get("addr", "").rsplit(":", 1)[0]
+    p1 = {"id": "path2", "transport": mp_bk, "addr": f"{host}:{mp_port}",
+          "priority": 2, "weight": 100, "role": "backup",
+          "connection_pool": p0.get("connection_pool", 6),
+          "aggressive_pool": False, "retry_interval": 3, "dial_timeout": 10}
+    if p0.get("direction") == "direct":
+        p1["direction"] = "direct"
+        p1["listen_addr"] = f"0.0.0.0:{mp_port}"
+    doc["paths"].append(p1)
+    e1_addr, e2_addr = p0["addr"], p1["addr"]
+
+doc["multipath"] = {
+    "enabled": True,
+    "mode": mp_mode,
+    "direct": {
+        "name": "mp1",
+        "direction": "both",
+        "mode": mp_mode,
+        "entries": [
+            {"id": "path1", "transport": tr1, "addr": e1_addr, "priority": 1, "weight": 100, "enabled": True, "role": "primary"},
+            {"id": "path2", "transport": mp_bk, "addr": e2_addr, "priority": 2, "weight": 100, "enabled": True, "role": "backup"},
+        ],
+    },
+}
+tmp = path + ".mp"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
+}
+
 ask_server_endpoint() {
     while true; do
         ask SERVER_ADDR "Server IPv4:port" ""
@@ -3233,6 +3376,7 @@ install_server() {
 
     ask_socks5
     ask_virtual_ip server
+    ask_multipath server "${PORT:-8443}"
     echo ""
 
     info "Bandwidth, buffers, windows, carrier counts : automatic (the core measures the path)"
@@ -3260,6 +3404,7 @@ install_server() {
     esac
     config_write_end
     apply_direction_config server
+    apply_multipath_config server
     apply_virtual_ip
     chmod 0600 "$CONFIG"
     ok "Config written: ${CONFIG}"
@@ -3311,6 +3456,9 @@ install_server() {
     fi
     if [ "${DIRECTION:-reverse}" = "direct" ]; then
         echo -e "  Direction : ${BOLD}direct${NC}  -> ${BOLD}${DIRECT_TARGET_ADDR}${NC}"
+    fi
+    if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_BACKUP:-}" ]; then
+        echo -e "  Multi-Path: ${BOLD}${MP_MODE}${NC}  (backup: ${BOLD}${MP_BACKUP}:${MP_PORT}${NC})"
     fi
     show_firewall_note "$PORT"
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
@@ -3478,6 +3626,7 @@ install_client() {
     fi
 
     ask_virtual_ip client
+    ask_multipath client "${SERVER_PORT:-8443}"
     echo ""
 
     info "Bandwidth, buffers, windows, carrier counts : automatic (the core measures the path)"
@@ -3505,6 +3654,7 @@ install_client() {
     esac
     config_write_end
     apply_direction_config client
+    apply_multipath_config client
     apply_virtual_ip
     chmod 0600 "$CONFIG"
     ok "Config written: ${CONFIG}"
@@ -3551,6 +3701,9 @@ install_client() {
     fi
     if [ "${DIRECTION:-reverse}" = "direct" ]; then
         echo -e "  Direction : ${BOLD}direct${NC}  ${DIM}(listening on 0.0.0.0:${SERVER_PORT} for server dials)${NC}"
+    fi
+    if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_BACKUP:-}" ]; then
+        echo -e "  Multi-Path: ${BOLD}${MP_MODE}${NC}  (backup: ${BOLD}${MP_BACKUP}:${MP_PORT}${NC})"
     fi
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
         echo -e "  URL path  : ${BOLD}${XHTTP_PATH}${NC}"
