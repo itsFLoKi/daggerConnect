@@ -1545,7 +1545,7 @@ ask_quantum_settings() {
     echo -e "  ${BOLD}Quantum Mode${NC}"
     echo "    1) auto  (recommended)"
     echo "    2) btr   (faster speed)"
-    echo "    3) drc   (higher stealth)"
+    echo "    3) drc   (high resilience)"
     echo ""
     while true; do
         ask QM_MODE_CHOICE "Mode (auto/btr/drc)" "auto"
