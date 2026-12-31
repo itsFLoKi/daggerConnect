@@ -1293,30 +1293,30 @@ parse_port_entry() {
 }
 
 build_ports_json() {
-    local first=1 p ptype pbind ptarget parsed
+    local first=1 p ptype pbind ptarget parsed target_host="${MAP_TARGET_HOST:-127.0.0.1}"
     for p in "$@"; do
         parsed=$(parse_port_entry "$p") || return 1
         IFS='|' read -r ptype pbind ptarget <<< "$parsed"
         if [ "$first" = "1" ]; then
-            printf '    { "type": "%s", "bind": "0.0.0.0:%s", "target": "127.0.0.1:%s" }' "$ptype" "$pbind" "$ptarget"
+            printf '    { "type": "%s", "bind": "0.0.0.0:%s", "target": "%s:%s" }' "$ptype" "$pbind" "$target_host" "$ptarget"
             first=0
         else
             printf ',
-    { "type": "%s", "bind": "0.0.0.0:%s", "target": "127.0.0.1:%s" }' "$ptype" "$pbind" "$ptarget"
+    { "type": "%s", "bind": "0.0.0.0:%s", "target": "%s:%s" }' "$ptype" "$pbind" "$target_host" "$ptarget"
         fi
     done
     echo ""
 }
 
 build_ports_yaml() {
-    local p ptype pbind ptarget parsed
+    local p ptype pbind ptarget parsed target_host="${MAP_TARGET_HOST:-127.0.0.1}"
     for p in "$@"; do
         parsed=$(parse_port_entry "$p") || return 1
         IFS='|' read -r ptype pbind ptarget <<< "$parsed"
         printf '      - type: "%s"
         bind: "0.0.0.0:%s"
-        target: "127.0.0.1:%s"
-' "$ptype" "$pbind" "$ptarget"
+        target: "%s:%s"
+' "$ptype" "$pbind" "$target_host" "$ptarget"
     done
 }
 
@@ -2848,9 +2848,10 @@ write_server_config_tun() {
     local encap="$7" profile="$8" iface="$9" spoof_src="${10}" spoof_dst="${11}" dcpi="${12}" tun_name="${13}"
     local heartbeat_sec="${14}" idle_timeout_sec="${15}"
     shift 15
-    local ports_json ports_yaml
-    ports_json=$(build_ports_json "$@")
-    ports_yaml=$(build_ports_yaml "$@")
+    local ports_json ports_yaml tun_target="${remote_addr%%/*}"
+    [ -z "$tun_target" ] && tun_target="127.0.0.1"
+    ports_json=$(MAP_TARGET_HOST="$tun_target" build_ports_json "$@")
+    ports_yaml=$(MAP_TARGET_HOST="$tun_target" build_ports_yaml "$@")
     [ -z "$tun_name" ] && tun_name="dagger0"
     mkdir -p "$CONFIG_DIR"
     if [ "$CONFIG_FMT" = "json" ]; then
@@ -3349,7 +3350,7 @@ install_server() {
             ask TUN_IFACE "Network interface  (leave empty for auto-detect)" ""
             ask_tun_liveness
             echo ""
-            ask TUN_DCPI_CHOICE "Enable DCPI (IPv4/proto58) (y/n)" "n"
+            ask TUN_DCPI_CHOICE "Enable DCPI (auto 6in4/ESP/proto58) (y/n)" "n"
             [ "$TUN_DCPI_CHOICE" = "y" ] || [ "$TUN_DCPI_CHOICE" = "Y" ] && TUN_DCPI="yes" || TUN_DCPI="no"
             TUN_SPOOF_CHOICE="n"
             if [ "$TUN_DCPI" != "yes" ]; then
@@ -3605,7 +3606,7 @@ install_client() {
             ask TUN_IFACE "Network interface  (leave empty for auto-detect)" ""
             ask_tun_liveness
             echo ""
-            ask TUN_DCPI_CHOICE "Enable DCPI (IPv4/proto58) (y/n)" "n"
+            ask TUN_DCPI_CHOICE "Enable DCPI (auto 6in4/ESP/proto58) (y/n)" "n"
             [ "$TUN_DCPI_CHOICE" = "y" ] || [ "$TUN_DCPI_CHOICE" = "Y" ] && TUN_DCPI="yes" || TUN_DCPI="no"
             TUN_SPOOF_CHOICE="n"
             if [ "$TUN_DCPI" != "yes" ]; then
