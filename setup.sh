@@ -308,19 +308,20 @@ ask_transport() {
     echo ""
     echo -e "  ${BOLD}Transport${NC}"
     local index=1 name
+    AUTOTUNNEL="false"
     QM_PROFILE=""
     QM_MODE="auto"
     TLSX_SNI="www.microsoft.com"
     DIRECTION="reverse"
     DIRECT_TARGET_ADDR=""
-    for name in tcp ws wss http https quantum quantum+ tun xhttp xhttps dc6 quantum-gaming nova tlsx; do
+    for name in tcp ws wss http https quantum quantum+ tun xhttp xhttps dc6 quantum-gaming nova tlsx "autotunnel (recommended)"; do
         printf '   %2d) %s
 ' "$index" "$name"
         index=$((index + 1))
     done
     echo ""
     while true; do
-        ask T_CHOICE "Transport" "1"
+        ask T_CHOICE "Transport" "15"
         case "$T_CHOICE" in
             1|tcp)     TRANSPORT="tcp";     break ;;
             2|ws)      TRANSPORT="ws";      break ;;
@@ -342,13 +343,21 @@ ask_transport() {
                 TRANSPORT="tlsx"
                 info "TLSX: no domain or SSL certificate required."
                 break ;;
-            *) warn "Please enter 1-14 or transport name." ;;
+            15|autotunnel|auto|smart_sticky)
+                AUTOTUNNEL="true"
+                TRANSPORT="tlsx"
+                CLIENT_CONN_POOL=8
+                info "AutoTunnel: tlsx + quantum (auto) + nova (smart_sticky)"
+                break ;;
+            *) warn "Please enter 1-15 or transport name." ;;
         esac
     done
-    case "$TRANSPORT" in
-        tcp|ws|wss|http|https|xhttp|xhttps|tlsx)
-            info "If this does not stay connected on your route, use quantum, nova or tun instead." ;;
-    esac
+    if [ "$AUTOTUNNEL" != "true" ]; then
+        case "$TRANSPORT" in
+            tcp|ws|wss|http|https|xhttp|xhttps|tlsx)
+                info "If this does not stay connected on your route, use quantum, nova or tun instead." ;;
+        esac
+    fi
 }
 
 select_transport_release() {
@@ -453,7 +462,7 @@ show_firewall_note() {
     lane=$(lane_tcp_port "$port")
     knock=$((port + 10000)); [ "$knock" -gt 65535 ] && knock=$((port - 1000))
     case "$TRANSPORT" in
-        tcp|ws|wss|http|https)
+        tcp|ws|wss|http|https|tlsx)
             echo -e "  ${DIM}Firewall: TCP ${port}.${NC}" ;;
         xhttp|xhttps)
             [ "$XHTTP_CDN" = "true" ] || echo -e "  ${DIM}Firewall: TCP ${port}.${NC}" ;;
@@ -467,6 +476,21 @@ show_firewall_note() {
         tun)
             echo -e "  ${YELLOW}Firewall: TCP $(lane_tcp_port "${TUN_L4_PORT:-443}") (lane; the raw wire needs no port).${NC}" ;;
     esac
+    if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_EXTRAS:-}" ]; then
+        local _ex _etr _ep _elane
+        IFS=',' read -r -a _ex_arr <<< "$MP_EXTRAS"
+        for _ex in "${_ex_arr[@]}"; do
+            _etr="${_ex%%:*}"; _ep="${_ex##*:}"
+            [ -n "$_etr" ] && [ -n "$_ep" ] || continue
+            _elane=$(lane_tcp_port "$_ep")
+            case "$_etr" in
+                quantum|nova)
+                    echo -e "  ${YELLOW}Firewall (${_etr}): TCP ${_ep}..$((_ep + 255)) and TCP ${_elane}.${NC}" ;;
+                *)
+                    echo -e "  ${DIM}Firewall (${_etr}): TCP ${_ep}.${NC}" ;;
+            esac
+        done
+    fi
 }
 
 show_new_transport_summary() {
@@ -1570,6 +1594,7 @@ ask_direction() {
     local role="$1"
     DIRECTION="reverse"
     DIRECT_TARGET_ADDR=""
+    [ "${AUTOTUNNEL:-false}" = "true" ] && return 0
     case "$TRANSPORT" in
         tun|xhttp|xhttps) return 0 ;;
     esac
@@ -1629,37 +1654,41 @@ PY
 MP_MODE="off"
 MP_BACKUP=""
 MP_PORT=""
+MP_EXTRAS=""
 
-ask_multipath() {
-    local role="$1" base_port="${2:-8443}"
-    MP_MODE="off"
-    MP_BACKUP=""
-    MP_PORT=""
-    case "$TRANSPORT" in
-        tun|dc6|xhttp|xhttps) return 0 ;;
-    esac
+setup_autotunnel_ports() {
+    local base_port="${1:-8443}" p2 p3 keep
+    MP_MODE="smart_sticky"
+    p2=$((base_port + 1000))
+    [ "$p2" -gt 55000 ] && p2=$((base_port - 1000))
+    [ "$p2" -lt 2000 ] && p2=9443
+    p3=$((p2 + 1000))
+    [ "$p3" -gt 58000 ] && p3=$((base_port - 2000))
+    [ "$p3" -lt 2000 ] && p3=10443
     echo ""
-    echo -e "  ${BOLD}Multi-Path / Failover${NC}  ${DIM}(optional — match both servers)${NC}"
-    echo "    1) Single path       (default)"
-    echo "    2) Failover          (auto switch to backup if primary drops)"
-    echo "    3) Active / Active   (use both paths together)"
-    echo "    4) Load Balance      (split traffic by path quality)"
-    echo "    5) Bonding           (combine both paths)"
+    info "AutoTunnel paths: tlsx:${base_port} + quantum:${p2} + nova:${p3}"
+    ask keep "Use these ports on both servers? (y/n)" "y"
+    if [ "${keep,,}" = "n" ] || [ "${keep,,}" = "no" ]; then
+        while true; do
+            ask_num_range p2 "Quantum port" "$p2" 1 65535
+            [ "$p2" != "$base_port" ] && break
+            warn "Must differ from primary port (${base_port})."
+        done
+        while true; do
+            ask_num_range p3 "Nova port" "$p3" 1 65535
+            [ "$p3" != "$base_port" ] && [ "$p3" != "$p2" ] && break
+            warn "Must differ from ${base_port} and ${p2}."
+        done
+    fi
+    MP_BACKUP="quantum"
+    MP_PORT="$p2"
+    MP_EXTRAS="quantum:${p2},nova:${p3}"
+}
+
+pick_extra_transport() {
+    local _var="$1" _prompt="$2" _def="${3:-1}" _c
     echo ""
-    local mc bc def_p2
-    while true; do
-        ask mc "Mode" "1"
-        case "${mc,,}" in
-            1|single|off|"") MP_MODE="off"; return 0 ;;
-            2|failover|active_backup) MP_MODE="active_backup"; break ;;
-            3|active_active)          MP_MODE="active_active"; break ;;
-            4|load_balance)           MP_MODE="load_balance"; break ;;
-            5|bonding)                MP_MODE="bonding"; break ;;
-            *) warn "Choose 1 to 5." ;;
-        esac
-    done
-    echo ""
-    echo -e "  ${BOLD}Backup transport${NC}"
+    echo -e "  ${BOLD}${_prompt}${NC}"
     echo "    1) tlsx"
     echo "    2) quantum"
     echo "    3) nova"
@@ -1669,18 +1698,56 @@ ask_multipath() {
     echo "    7) xhttp"
     echo ""
     while true; do
-        ask bc "Backup transport" "1"
-        case "${bc,,}" in
-            1|tlsx)    MP_BACKUP="tlsx"; break ;;
-            2|quantum) MP_BACKUP="quantum"; break ;;
-            3|nova)    MP_BACKUP="nova"; break ;;
-            4|tcp)     MP_BACKUP="tcp"; break ;;
-            5|ws)      MP_BACKUP="ws"; break ;;
-            6|http)    MP_BACKUP="http"; break ;;
-            7|xhttp)   MP_BACKUP="xhttp"; break ;;
+        ask _c "$_prompt" "$_def"
+        case "${_c,,}" in
+            1|tlsx)    printf -v "$_var" '%s' "tlsx"; break ;;
+            2|quantum) printf -v "$_var" '%s' "quantum"; break ;;
+            3|nova)    printf -v "$_var" '%s' "nova"; break ;;
+            4|tcp)     printf -v "$_var" '%s' "tcp"; break ;;
+            5|ws)      printf -v "$_var" '%s' "ws"; break ;;
+            6|http)    printf -v "$_var" '%s' "http"; break ;;
+            7|xhttp)   printf -v "$_var" '%s' "xhttp"; break ;;
             *) warn "Choose 1 to 7." ;;
         esac
     done
+}
+
+ask_multipath() {
+    local role="$1" base_port="${2:-8443}"
+    MP_MODE="off"
+    MP_BACKUP=""
+    MP_PORT=""
+    MP_EXTRAS=""
+    if [ "${AUTOTUNNEL:-false}" = "true" ]; then
+        setup_autotunnel_ports "$base_port"
+        return 0
+    fi
+    case "$TRANSPORT" in
+        tun|dc6|xhttp|xhttps) return 0 ;;
+    esac
+    echo ""
+    echo -e "  ${BOLD}Multi-Path / Failover${NC}  ${DIM}(optional — match both servers)${NC}"
+    echo "    1) Single path       (default)"
+    echo "    2) Smart Sticky      (recommended: stays on last healthy best path, zero flap)"
+    echo "    3) Failover          (auto switch to backup if primary drops)"
+    echo "    4) Active / Active   (use both paths together)"
+    echo "    5) Load Balance      (split traffic by path quality)"
+    echo "    6) Bonding           (combine both paths)"
+    echo ""
+    local mc def_p2 add3 tr3 p3 def_p3
+    while true; do
+        ask mc "Mode" "1"
+        case "${mc,,}" in
+            1|single|off|"")           MP_MODE="off"; return 0 ;;
+            2|smart|smart_sticky)      MP_MODE="smart_sticky"; break ;;
+            3|failover|active_backup)  MP_MODE="active_backup"; break ;;
+            4|active_active)           MP_MODE="active_active"; break ;;
+            5|load_balance)            MP_MODE="load_balance"; break ;;
+            6|bonding)                 MP_MODE="bonding"; break ;;
+            *) warn "Choose 1 to 6." ;;
+        esac
+    done
+    pick_extra_transport MP_BACKUP "Backup transport" "2"
     def_p2=$((base_port + 1000))
     [ "$def_p2" -gt 58000 ] && def_p2=$((base_port - 1000))
     [ "$def_p2" -lt 2000 ] && def_p2=9443
@@ -1689,30 +1756,63 @@ ask_multipath() {
         [ "$MP_PORT" != "$base_port" ] && break
         warn "Backup port must be different from primary port (${base_port})."
     done
-    info "Multi-Path : ${MP_MODE} (backup: ${MP_BACKUP} :${MP_PORT})"
+    MP_EXTRAS="${MP_BACKUP}:${MP_PORT}"
+    ask add3 "Add a 3rd transport? (y/n)" "n"
+    if [ "${add3,,}" = "y" ] || [ "${add3,,}" = "yes" ]; then
+        pick_extra_transport tr3 "3rd transport" "3"
+        def_p3=$((MP_PORT + 1000))
+        [ "$def_p3" -gt 58000 ] && def_p3=$((base_port - 2000))
+        [ "$def_p3" -lt 2000 ] && def_p3=10443
+        while true; do
+            ask_num_range p3 "3rd transport port" "$def_p3" 1 65535
+            [ "$p3" != "$base_port" ] && [ "$p3" != "$MP_PORT" ] && break
+            warn "Port must differ from ${base_port} and ${MP_PORT}."
+        done
+        MP_EXTRAS="${MP_EXTRAS},${tr3}:${p3}"
+    fi
+    info "Multi-Path : ${MP_MODE} (${TRANSPORT}:${base_port} + ${MP_EXTRAS//,/ + })"
 }
 
 apply_multipath_config() {
     local role="$1"
     [ "${MP_MODE:-off}" != "off" ] || return 0
-    [ -n "${MP_BACKUP:-}" ] && [ -n "${MP_PORT:-}" ] || return 0
-    python3 - "$CONFIG" "$role" "$MP_MODE" "$MP_BACKUP" "$MP_PORT" "${SERVER_IP:-}" "${DIRECT_TARGET_ADDR:-}" <<'PY'
+    local extras="${MP_EXTRAS:-}"
+    if [ -z "$extras" ] && [ -n "${MP_BACKUP:-}" ] && [ -n "${MP_PORT:-}" ]; then
+        extras="${MP_BACKUP}:${MP_PORT}"
+    fi
+    [ -n "$extras" ] || return 0
+    python3 - "$CONFIG" "$role" "$MP_MODE" "$extras" "${SERVER_IP:-}" "${DIRECT_TARGET_ADDR:-}" <<'PY'
 import json, os, sys
-path, role, mp_mode, mp_bk, mp_port_s, srv_ip, direct_target = sys.argv[1:]
-mp_port = int(mp_port_s)
+path, role, mp_mode, extras_s, srv_ip, direct_target = sys.argv[1:]
+extra_list = []
+for item in extras_s.split(","):
+    item = item.strip()
+    if ":" not in item:
+        continue
+    tr, p_s = item.rsplit(":", 1)
+    tr = tr.strip()
+    p_i = int(p_s.strip())
+    if tr and 1 <= p_i <= 65535:
+        extra_list.append((tr, p_i))
+if not extra_list:
+    sys.exit(0)
+
 with open(path, encoding="utf-8") as fh:
     doc = json.load(fh)
-if mp_bk == "quantum" and "quantum" not in doc:
-    doc["quantum"] = {"mode": "auto", "mtu": 1350, "block": "aes"}
-elif mp_bk == "tlsx" and "http_settings" not in doc:
-    doc["http_settings"] = {"fake_domain": "www.microsoft.com"}
-elif mp_bk == "ws" and "ws_settings" not in doc:
-    doc["ws_settings"] = {"path": "/ws"}
-elif mp_bk == "http" and "http_settings" not in doc:
-    doc["http_settings"] = {"fake_domain": "www.google.com", "path": "/search"}
-elif mp_bk == "xhttp" and "xhttp" not in doc:
-    doc["xhttp"] = {"mode": "packet-up", "path": "/"}
 
+for ex_tr, _ in extra_list:
+    if ex_tr == "quantum" and "quantum" not in doc:
+        doc["quantum"] = {"mode": "auto", "mtu": 1350, "block": "aes"}
+    elif ex_tr == "tlsx" and "http_settings" not in doc:
+        doc["http_settings"] = {"fake_domain": "www.microsoft.com"}
+    elif ex_tr == "ws" and "ws_settings" not in doc:
+        doc["ws_settings"] = {"path": "/ws"}
+    elif ex_tr == "http" and "http_settings" not in doc:
+        doc["http_settings"] = {"fake_domain": "www.google.com", "path": "/search"}
+    elif ex_tr == "xhttp" and "xhttp" not in doc:
+        doc["xhttp"] = {"mode": "packet-up", "path": "/"}
+
+entries = []
 if role == "server":
     l0 = doc["listeners"][0]
     tr1 = l0.get("transport", doc.get("transport", "tcp"))
@@ -1720,16 +1820,19 @@ if role == "server":
     l0["priority"] = 1
     l0["weight"] = 100
     l0["failover_group"] = "mp1"
-    l1 = {"id": "path2", "addr": f"0.0.0.0:{mp_port}", "transport": mp_bk,
-          "priority": 2, "weight": 100, "failover_group": "mp1"}
-    if l0.get("direction") == "direct":
-        l1["direction"] = "direct"
-        if direct_target and ":" in direct_target:
-            dip = direct_target.rsplit(":", 1)[0]
-            l1["target_addr"] = f"{dip}:{mp_port}"
-        l1["connection_pool"] = l0.get("connection_pool", 6)
-    doc["listeners"].append(l1)
-    e1_addr, e2_addr = l0["addr"], l1["addr"]
+    entries.append({"id": "path1", "transport": tr1, "addr": l0["addr"], "priority": 1, "weight": 100, "enabled": True, "role": "primary"})
+    for idx, (ex_tr, ex_port) in enumerate(extra_list, start=2):
+        pid = f"path{idx}"
+        l_ex = {"id": pid, "addr": f"0.0.0.0:{ex_port}", "transport": ex_tr,
+                "priority": idx, "weight": 100, "failover_group": "mp1"}
+        if l0.get("direction") == "direct":
+            l_ex["direction"] = "direct"
+            if direct_target and ":" in direct_target:
+                dip = direct_target.rsplit(":", 1)[0]
+                l_ex["target_addr"] = f"{dip}:{ex_port}"
+            l_ex["connection_pool"] = min(int(l0.get("connection_pool", 6)), 6)
+        doc["listeners"].append(l_ex)
+        entries.append({"id": pid, "transport": ex_tr, "addr": l_ex["addr"], "priority": idx, "weight": 100, "enabled": True, "role": "backup"})
 else:
     p0 = doc["paths"][0]
     tr1 = p0.get("transport", doc.get("transport", "tcp"))
@@ -1738,29 +1841,37 @@ else:
     p0["weight"] = 100
     p0["role"] = "primary"
     host = srv_ip or p0.get("addr", "").rsplit(":", 1)[0]
-    p1 = {"id": "path2", "transport": mp_bk, "addr": f"{host}:{mp_port}",
-          "priority": 2, "weight": 100, "role": "backup",
-          "connection_pool": p0.get("connection_pool", 6),
-          "aggressive_pool": False, "retry_interval": 3, "dial_timeout": 10}
-    if p0.get("direction") == "direct":
-        p1["direction"] = "direct"
-        p1["listen_addr"] = f"0.0.0.0:{mp_port}"
-    doc["paths"].append(p1)
-    e1_addr, e2_addr = p0["addr"], p1["addr"]
+    entries.append({"id": "path1", "transport": tr1, "addr": p0["addr"], "priority": 1, "weight": 100, "enabled": True, "role": "primary"})
+    base_pool = int(p0.get("connection_pool", 6))
+    for idx, (ex_tr, ex_port) in enumerate(extra_list, start=2):
+        pid = f"path{idx}"
+        p_ex = {"id": pid, "transport": ex_tr, "addr": f"{host}:{ex_port}",
+                "priority": idx, "weight": 100, "role": "backup",
+                "connection_pool": min(base_pool, 6),
+                "aggressive_pool": False, "retry_interval": 3, "dial_timeout": 10}
+        if p0.get("direction") == "direct":
+            p_ex["direction"] = "direct"
+            p_ex["listen_addr"] = f"0.0.0.0:{ex_port}"
+        doc["paths"].append(p_ex)
+        entries.append({"id": pid, "transport": ex_tr, "addr": p_ex["addr"], "priority": idx, "weight": 100, "enabled": True, "role": "backup"})
 
-doc["multipath"] = {
+mp_block = {
     "enabled": True,
     "mode": mp_mode,
     "direct": {
         "name": "mp1",
         "direction": "both",
         "mode": mp_mode,
-        "entries": [
-            {"id": "path1", "transport": tr1, "addr": e1_addr, "priority": 1, "weight": 100, "enabled": True, "role": "primary"},
-            {"id": "path2", "transport": mp_bk, "addr": e2_addr, "priority": 2, "weight": 100, "enabled": True, "role": "backup"},
-        ],
+        "entries": entries,
     },
 }
+if mp_mode == "smart_sticky":
+    mp_block["failover_loss_pct"] = 5.0
+    mp_block["failover_rtt_ms"] = 280
+    mp_block["failback_hold_sec"] = 25
+    mp_block["probe_interval_sec"] = 2
+
+doc["multipath"] = mp_block
 tmp = path + ".mp"
 with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
     json.dump(doc, fh, indent=2)
@@ -3332,8 +3443,10 @@ install_server() {
             echo ""
             ;;
         tlsx)
-            ask TLSX_SNI "Decoy SNI hostname (no SSL cert needed)" "www.microsoft.com"
-            echo ""
+            if [ "${AUTOTUNNEL:-false}" != "true" ]; then
+                ask TLSX_SNI "Decoy SNI hostname (no SSL cert needed)" "www.microsoft.com"
+                echo ""
+            fi
             ;;
         tun)
             ask_tun_encapsulation
@@ -3458,8 +3571,9 @@ install_server() {
     if [ "${DIRECTION:-reverse}" = "direct" ]; then
         echo -e "  Direction : ${BOLD}direct${NC}  -> ${BOLD}${DIRECT_TARGET_ADDR}${NC}"
     fi
-    if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_BACKUP:-}" ]; then
-        echo -e "  Multi-Path: ${BOLD}${MP_MODE}${NC}  (backup: ${BOLD}${MP_BACKUP}:${MP_PORT}${NC})"
+    if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_EXTRAS:-${MP_BACKUP:-}}" ]; then
+        local _mp_show="${MP_EXTRAS:-${MP_BACKUP}:${MP_PORT}}"
+        echo -e "  Multi-Path: ${BOLD}${MP_MODE}${NC}  (${BOLD}${TRANSPORT}:${PORT} + ${_mp_show//,/ + }${NC})"
     fi
     show_firewall_note "$PORT"
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
@@ -3515,7 +3629,7 @@ install_client() {
     select_transport_release client || return 1
     echo ""
 
-    if [ "$TRANSPORT" != "tun" ] && [ "$TRANSPORT" != "xhttp" ] && [ "$TRANSPORT" != "xhttps" ]; then
+    if [ "${AUTOTUNNEL:-false}" != "true" ] && [ "$TRANSPORT" != "tun" ] && [ "$TRANSPORT" != "xhttp" ] && [ "$TRANSPORT" != "xhttps" ]; then
         ask_connection_pool
     fi
 
@@ -3588,8 +3702,10 @@ install_client() {
             echo ""
             ;;
         tlsx)
-            ask TLSX_SNI "Decoy SNI hostname (must match server)" "www.microsoft.com"
-            echo ""
+            if [ "${AUTOTUNNEL:-false}" != "true" ]; then
+                ask TLSX_SNI "Decoy SNI hostname (must match server)" "www.microsoft.com"
+                echo ""
+            fi
             ;;
         tun)
             ask_tun_encapsulation
@@ -3703,8 +3819,9 @@ install_client() {
     if [ "${DIRECTION:-reverse}" = "direct" ]; then
         echo -e "  Direction : ${BOLD}direct${NC}  ${DIM}(listening on 0.0.0.0:${SERVER_PORT} for server dials)${NC}"
     fi
-    if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_BACKUP:-}" ]; then
-        echo -e "  Multi-Path: ${BOLD}${MP_MODE}${NC}  (backup: ${BOLD}${MP_BACKUP}:${MP_PORT}${NC})"
+    if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_EXTRAS:-${MP_BACKUP:-}}" ]; then
+        local _mp_show="${MP_EXTRAS:-${MP_BACKUP}:${MP_PORT}}"
+        echo -e "  Multi-Path: ${BOLD}${MP_MODE}${NC}  (${BOLD}${TRANSPORT}:${SERVER_PORT} + ${_mp_show//,/ + }${NC})"
     fi
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
         echo -e "  URL path  : ${BOLD}${XHTTP_PATH}${NC}"
