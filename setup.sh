@@ -1830,7 +1830,7 @@ if role == "server":
             if direct_target and ":" in direct_target:
                 dip = direct_target.rsplit(":", 1)[0]
                 l_ex["target_addr"] = f"{dip}:{ex_port}"
-            l_ex["connection_pool"] = min(int(l0.get("connection_pool", 6)), 6)
+            l_ex["connection_pool"] = 2 if mp_mode in ("smart_sticky", "active_backup") else min(int(l0.get("connection_pool", 6)), 4)
         doc["listeners"].append(l_ex)
         entries.append({"id": pid, "transport": ex_tr, "addr": l_ex["addr"], "priority": idx, "weight": 100, "enabled": True, "role": "backup"})
 else:
@@ -1843,11 +1843,12 @@ else:
     host = srv_ip or p0.get("addr", "").rsplit(":", 1)[0]
     entries.append({"id": "path1", "transport": tr1, "addr": p0["addr"], "priority": 1, "weight": 100, "enabled": True, "role": "primary"})
     base_pool = int(p0.get("connection_pool", 6))
+    backup_pool = 2 if mp_mode in ("smart_sticky", "active_backup") else min(base_pool, 4)
     for idx, (ex_tr, ex_port) in enumerate(extra_list, start=2):
         pid = f"path{idx}"
         p_ex = {"id": pid, "transport": ex_tr, "addr": f"{host}:{ex_port}",
                 "priority": idx, "weight": 100, "role": "backup",
-                "connection_pool": min(base_pool, 6),
+                "connection_pool": backup_pool,
                 "aggressive_pool": False, "retry_interval": 3, "dial_timeout": 10}
         if p0.get("direction") == "direct":
             p_ex["direction"] = "direct"
