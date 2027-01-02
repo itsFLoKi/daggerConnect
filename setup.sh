@@ -1679,14 +1679,13 @@ ask_direction() {
     local role="$1"
     DIRECTION="reverse"
     DIRECT_TARGET_ADDR=""
-    [ "${AUTOTUNNEL:-false}" = "true" ] && return 0
     case "$TRANSPORT" in
-        tun|xhttp|xhttps) return 0 ;;
+        tun) return 0 ;;
     esac
     echo ""
-    echo -e "  ${BOLD}Direction${NC}  ${DIM}(match both servers)${NC}"
-    echo "    1) reverse  (default: Client -> Server)"
-    echo "    2) direct   (Server -> Client)"
+    echo -e "  ${BOLD}Direction${NC}  ${DIM}(must match on BOTH servers)${NC}"
+    echo "    1) reverse  (default: Client/Foreign -> Server/Iran)"
+    echo "    2) direct   (Server/Iran -> Client/Foreign)"
     echo ""
     while true; do
         ask DIR_CHOICE "Direction (reverse/direct)" "1"
@@ -1697,26 +1696,45 @@ ask_direction() {
         esac
     done
     if [ "$DIRECTION" = "direct" ] && [ "$role" = "server" ]; then
-        while true; do
-            ask DIRECT_TARGET_ADDR "Client public IPv4:port (server dials this address)" ""
-            local dip="${DIRECT_TARGET_ADDR%%:*}" dport="${DIRECT_TARGET_ADDR##*:}"
-            if validate_ip "$dip" && [[ "$dport" =~ ^[0-9]{1,5}$ ]] && [ "$dip" != "$dport" ] && [ "$dport" -ge 1 ] && [ "$dport" -le 65535 ]; then
-                PORT="$((10#$dport))"
-                break
-            fi
-            warn "Enter Client IPv4:port, e.g. 203.0.113.20:8443."
-        done
+        if [ "$TRANSPORT" = "dc6" ]; then
+            while true; do
+                ask DIRECT_TARGET_ADDR "Client public IPv6:port (e.g. [2001:db8::2]:8443)" ""
+                local dip="" dport=""
+                if [[ "$DIRECT_TARGET_ADDR" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]{1,5})$ ]]; then
+                    dip="${BASH_REMATCH[1]}"
+                    dport="${BASH_REMATCH[2]}"
+                fi
+                if [ -n "$dip" ] && validate_transport_ip "$dip" 6 client && [ "$dport" -ge 1 ] && [ "$dport" -le 65535 ]; then
+                    PORT="$((10#$dport))"
+                    DIRECT_TARGET_ADDR="[${dip}]:${PORT}"
+                    break
+                fi
+                warn "Enter Client [IPv6]:port, e.g. [2001:db8::2]:8443."
+            done
+        else
+            while true; do
+                ask DIRECT_TARGET_ADDR "Client public IPv4:port (server dials this address)" ""
+                local dip="${DIRECT_TARGET_ADDR%%:*}" dport="${DIRECT_TARGET_ADDR##*:}"
+                if validate_ip "$dip" && [[ "$dport" =~ ^[0-9]{1,5}$ ]] && [ "$dip" != "$dport" ] && [ "$dport" -ge 1 ] && [ "$dport" -le 65535 ]; then
+                    PORT="$((10#$dport))"
+                    DIRECT_TARGET_ADDR="${dip}:${PORT}"
+                    break
+                fi
+                warn "Enter Client IPv4:port, e.g. 203.0.113.20:8443."
+            done
+        fi
     fi
 }
 
 apply_direction_config() {
     [ "${DIRECTION:-reverse}" = "direct" ] || return 0
-    python3 - "$CONFIG" "$1" "${DIRECT_TARGET_ADDR:-}" "${PORT:-8443}" "${SERVER_PORT:-8443}" <<'PY'
+    python3 - "$CONFIG" "$1" "${DIRECT_TARGET_ADDR:-}" "${PORT:-8443}" "${SERVER_PORT:-8443}" "${CERT_FILE:-}" "${KEY_FILE:-}" <<'PY'
 import json, os, sys
-path, role, target_addr, srv_port, cli_port = sys.argv[1:]
+path, role, target_addr, srv_port, cli_port, cert_file, key_file = sys.argv[1:]
 with open(path, encoding="utf-8") as fh:
     doc = json.load(fh)
 doc["direction"] = "direct"
+tr_global = str(doc.get("transport", "")).lower()
 if role == "server":
     for lst in doc.get("listeners", []):
         lst["direction"] = "direct"
@@ -1727,7 +1745,13 @@ else:
     lp = cli_port or srv_port or "8443"
     for p in doc.get("paths", []):
         p["direction"] = "direct"
-        p["listen_addr"] = f"0.0.0.0:{lp}"
+        tr_p = str(p.get("transport", tr_global)).lower()
+        p["listen_addr"] = f"[::]:{lp}" if tr_p == "dc6" else f"0.0.0.0:{lp}"
+        if tr_p == "dc6" and str(p.get("ipv6_addr", "")).startswith("[::]:"):
+            p.pop("ipv6_addr", None)
+        if cert_file and key_file and tr_p in ("wss", "https", "xhttps"):
+            p["cert_file"] = cert_file
+            p["key_file"] = key_file
 tmp = path + ".dir"
 with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
     json.dump(doc, fh, indent=2)
@@ -2018,6 +2042,22 @@ ask_server_endpoint() {
         SERVER_PORT=$((10#$SERVER_PORT))
         break
     done
+}
+
+ask_direct_client_endpoint() {
+    while true; do
+        ask_required SERVER_IP "Server licensed IPv4 (Iran server IP)"
+        if ! validate_ip "$SERVER_IP"; then
+            warn "Enter a valid IPv4 address."
+            continue
+        fi
+        if [ "$TRANSPORT" = dc6 ] && ! validate_transport_ip "$SERVER_IP" 4 client; then
+            warn "Enter a unicast IPv4 address."
+            continue
+        fi
+        break
+    done
+    ask_num_range SERVER_PORT "Client listen port (Server dials this port)" 8443 1 65535
 }
 
 ask_tun_liveness() {
@@ -3532,7 +3572,13 @@ install_server() {
     echo ""
 
     case "$TRANSPORT" in
-        dc6) ask_dc6_address server ;;
+        dc6)
+            if [ "$DIRECTION" = "direct" ]; then
+                DC6_IPV6="::"
+            else
+                ask_dc6_address server
+            fi
+            ;;
         ws|wss)
             ask WS_PATH "WebSocket path" "/ws"
             echo ""
@@ -3552,7 +3598,14 @@ install_server() {
                 XHTTP_PEER_IP=""; XHTTP_PUBLIC_IP=""; XHTTP_CDN_POOL="6"
             fi
             if [ "$XHTTP_CDN" = "true" ]; then
+                if [ "$DIRECTION" = "direct" ]; then
+                    warn "Cloudflare CDN uses reverse direction; switching direction to reverse."
+                    DIRECTION="reverse"
+                    DIRECT_TARGET_ADDR=""
+                fi
                 PORT="$XHTTP_CDN_PORT"
+            elif [ "$DIRECTION" = "direct" ]; then
+                info "Direct target : ${DIRECT_TARGET_ADDR}"
             else
                 echo ""
                 ask_num_range PORT "Listen port" 8443 1 65535
@@ -3600,8 +3653,9 @@ install_server() {
             ;;
     esac
 
-    if [ "$TRANSPORT" = "wss" ] || [ "$TRANSPORT" = "https" ] ||
-       { [ "$TRANSPORT" = "xhttps" ] && [ "$XHTTP_CDN" != "true" ]; }; then
+    if [ "$DIRECTION" != "direct" ] && {
+       [ "$TRANSPORT" = "wss" ] || [ "$TRANSPORT" = "https" ] ||
+       { [ "$TRANSPORT" = "xhttps" ] && [ "$XHTTP_CDN" != "true" ]; }; }; then
         ask_ssl_cert
         echo ""
     fi
@@ -3758,6 +3812,9 @@ install_client() {
         SERVER_PORT="8443"
     elif [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
         :
+    elif [ "$DIRECTION" = "direct" ]; then
+        ask_direct_client_endpoint
+        echo ""
     else
         [ "$TRANSPORT" = "dc6" ] && info "Enter the server's LICENSED IPv4 and tunnel port here. IPv6 is requested separately."
         ask_server_endpoint
@@ -3768,7 +3825,13 @@ install_client() {
     echo ""
 
     case "$TRANSPORT" in
-        dc6) ask_dc6_address client ;;
+        dc6)
+            if [ "$DIRECTION" = "direct" ]; then
+                DC6_IPV6="::"
+            else
+                ask_dc6_address client
+            fi
+            ;;
         ws|wss)
             ask WS_PATH "WebSocket path  (must match server)" "/ws"
             echo ""
@@ -3788,6 +3851,10 @@ install_client() {
                 XHTTP_PEER_IP=""; XHTTP_PUBLIC_IP=""; XHTTP_CDN_POOL="6"
             fi
             if [ "$XHTTP_CDN" = "true" ]; then
+                if [ "$DIRECTION" = "direct" ]; then
+                    warn "Cloudflare CDN uses reverse direction; switching direction to reverse."
+                    DIRECTION="reverse"
+                fi
                 echo ""
                 while true; do
                     ask_required SERVER_IP "Server IP"
@@ -3814,7 +3881,11 @@ install_client() {
             else
                 echo ""
                 ask_connection_pool
-                ask_server_endpoint
+                if [ "$DIRECTION" = "direct" ]; then
+                    ask_direct_client_endpoint
+                else
+                    ask_server_endpoint
+                fi
             fi
             echo ""
             ;;
@@ -3859,7 +3930,12 @@ install_client() {
             ;;
     esac
 
-    if [ "$TRANSPORT" = "wss" ] || [ "$TRANSPORT" = "https" ]; then
+    if [ "$DIRECTION" = "direct" ] && {
+       [ "$TRANSPORT" = "wss" ] || [ "$TRANSPORT" = "https" ] ||
+       { [ "$TRANSPORT" = "xhttps" ] && [ "$XHTTP_CDN" != "true" ]; }; }; then
+        ask_ssl_cert
+        echo ""
+    elif [ "$TRANSPORT" = "wss" ] || [ "$TRANSPORT" = "https" ]; then
         echo ""
     fi
 
@@ -3938,7 +4014,9 @@ install_client() {
         echo -e "  Decoy SNI : ${BOLD}${TLSX_SNI:-www.microsoft.com}${NC}"
     fi
     if [ "${DIRECTION:-reverse}" = "direct" ]; then
-        echo -e "  Direction : ${BOLD}direct${NC}  ${DIM}(listening on 0.0.0.0:${SERVER_PORT} for server dials)${NC}"
+        local _bind_show="0.0.0.0:${SERVER_PORT}"
+        [ "$TRANSPORT" = "dc6" ] && _bind_show="[::]:${SERVER_PORT}"
+        echo -e "  Direction : ${BOLD}direct${NC}  ${DIM}(listening on ${_bind_show} for server dials)${NC}"
     fi
     if [ "${MP_MODE:-off}" != "off" ] && [ -n "${MP_EXTRAS:-${MP_BACKUP:-}}" ]; then
         local _mp_show="${MP_EXTRAS:-${MP_BACKUP}:${MP_PORT}}"
