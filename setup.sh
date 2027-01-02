@@ -14,12 +14,17 @@ fi
 
 LAUNCHER="/usr/local/bin/DaggerLauncher"
 TRANSPORT_MIN_VERSION="v5.0.0"
-LAUNCHER_BASE_URL="https://github.com/itsFLoKi/daggerConnect/releases/latest/download"
+LAUNCHER_BASE_URL="https://daggerconnect.site/dc-v432/assets/latest"
+LAUNCHER_MIRROR_IR1="https://ir.daggerconnect.site/dc-v432/assets/latest"
+LAUNCHER_MIRROR_IR2="https://ir2.daggerconnect.site/dc-v432/assets/latest"
+LAUNCHER_MIRROR_MAIN="https://daggerconnect.site/dc-v432/assets/latest"
+LAUNCHER_MIRROR_BACKUP="https://backup.daggerconnect.site/dc-v432/assets/latest"
+LAUNCHER_MIRROR_GITHUB="https://github.com/itsFLoKi/daggerConnect/releases/latest/download"
 # The launcher for this machine; it then fetches the core of the same architecture by itself.
 case "$(uname -m)" in
-    x86_64|amd64)  LAUNCHER_ARCH="amd64"; LAUNCHER_ELF_MACHINE="3e00"; LAUNCHER_LATEST_URL="${LAUNCHER_BASE_URL}/DaggerLauncher" ;;
-    aarch64|arm64) LAUNCHER_ARCH="arm64"; LAUNCHER_ELF_MACHINE="b700"; LAUNCHER_LATEST_URL="${LAUNCHER_BASE_URL}/DaggerLauncher-arm64" ;;
-    *)             LAUNCHER_ARCH="";      LAUNCHER_ELF_MACHINE="";     LAUNCHER_LATEST_URL="" ;;
+    x86_64|amd64)  LAUNCHER_ARCH="amd64"; LAUNCHER_ELF_MACHINE="3e00"; LAUNCHER_ASSET="DaggerLauncher";       LAUNCHER_LATEST_URL="${LAUNCHER_BASE_URL}/DaggerLauncher" ;;
+    aarch64|arm64) LAUNCHER_ARCH="arm64"; LAUNCHER_ELF_MACHINE="b700"; LAUNCHER_ASSET="DaggerLauncher-arm64"; LAUNCHER_LATEST_URL="${LAUNCHER_BASE_URL}/DaggerLauncher-arm64" ;;
+    *)             LAUNCHER_ARCH="";      LAUNCHER_ELF_MACHINE="";     LAUNCHER_ASSET="";                     LAUNCHER_LATEST_URL="" ;;
 esac
 CONFIG_DIR="/etc/DaggerConnect"
 CONFIG=""
@@ -830,65 +835,145 @@ tune_network() {
     info "Existing sysctl files, congestion control and interface queues are preserved."
 }
 
+launcher_mirror_fallback_ip() {
+    case "$1" in
+        ir.daggerconnect.site)     echo "94.184.40.23" ;;
+        ir2.daggerconnect.site)    echo "37.202.228.169" ;;
+        daggerconnect.site)        echo "91.107.155.118" ;;
+        backup.daggerconnect.site) echo "45.13.226.33" ;;
+        *)                         echo "" ;;
+    esac
+}
+
+launcher_curl_fetch() {
+    local url="$1" out="$2" max_time="${3:-60}" host ip rc=0
+    if curl -4 --fail --silent --location --noproxy '*' \
+        --connect-timeout 6 --max-time "$max_time" \
+        -o "$out" "$url" 2>/dev/null; then
+        return 0
+    fi
+    rc=$?
+    # If OS DNS (e.g. 8.8.8.8 during outages) failed, retry with pinned emergency IP while keeping full TLS SNI/cert check.
+    host=$(printf '%s' "$url" | sed -E 's#^https?://([^/:]+).*#\1#')
+    ip=$(launcher_mirror_fallback_ip "$host")
+    if [ -n "$ip" ]; then
+        if curl -4 --fail --silent --location --noproxy '*' \
+            --resolve "${host}:443:${ip}" \
+            --connect-timeout 6 --max-time "$max_time" \
+            -o "$out" "$url" 2>/dev/null; then
+            return 0
+        fi
+        rc=$?
+    fi
+    return "$rc"
+}
+
+launcher_is_iran_hint() {
+    local role="${1:-}"
+    [ "$role" = "server" ] && return 0
+    [ "$role" = "client" ] && return 1
+    if [ -d "${CONFIG_DIR:-/etc/DaggerConnect}" ] && \
+        grep -qE '"mode"[[:space:]]*:[[:space:]]*"server"|^[[:space:]]*mode:[[:space:]]*server' \
+            "${CONFIG_DIR:-/etc/DaggerConnect}"/*.json "${CONFIG_DIR:-/etc/DaggerConnect}"/*.yaml 2>/dev/null; then
+        return 0
+    fi
+    if [ -r /etc/timezone ] && grep -qi 'Asia/Tehran' /etc/timezone 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
 download_latest_launcher() {
-    local tmp magic size machine
-    if [ -z "$LAUNCHER_ARCH" ]; then
+    local role="${1:-}" tmp sum_tmp magic size machine want got cur_sha=""
+    local base url host rc mirrors=()
+    if [ -z "$LAUNCHER_ARCH" ] || [ -z "$LAUNCHER_ASSET" ]; then
         warn "Only amd64 and arm64 servers are supported (this one reports: $(uname -m))."
         return 1
     fi
     mkdir -p "$(dirname "$LAUNCHER")"
-    tmp=$(mktemp "${LAUNCHER}.XXXXXX")
-
-    if ! curl --fail --silent --show-error --location \
-        --retry 3 --retry-delay 2 --retry-connrefused \
-        --connect-timeout 15 --max-time 180 \
-        -o "$tmp" "$LAUNCHER_LATEST_URL"; then
-        rm -f "$tmp"
-        return 1
+    if [ -f "$LAUNCHER" ] && command -v sha256sum >/dev/null 2>&1; then
+        cur_sha=$(sha256sum "$LAUNCHER" 2>/dev/null | awk '{print tolower($1)}')
     fi
 
-    size=$(wc -c < "$tmp" 2>/dev/null || echo 0)
-    magic=$(LC_ALL=C od -An -tx1 -N4 "$tmp" 2>/dev/null | tr -d ' \n')
-    if [ "$magic" != "7f454c46" ] || [ "$size" -lt 1048576 ]; then
-        rm -f "$tmp"
-        warn "Latest launcher asset is not a valid Linux ELF binary (size=${size}, magic=${magic:-unknown})."
-        return 1
+    if [ -n "${DC_LAUNCHER_MIRROR:-}" ]; then
+        mirrors+=("${DC_LAUNCHER_MIRROR%/}")
     fi
-
-    machine=$(LC_ALL=C od -An -tx1 -j18 -N2 "$tmp" 2>/dev/null | tr -d ' \n')
-    if [ "$machine" != "$LAUNCHER_ELF_MACHINE" ]; then
-        rm -f "$tmp"
-        warn "Latest launcher asset is not built for this server's architecture (${LAUNCHER_ARCH})."
-        return 1
-    fi
-
-    # A checksum published next to the binary decides. Without one, what vouches
-    # for the file is HTTPS and the checks above.
-    local sum_tmp want got
-    sum_tmp=$(mktemp "${LAUNCHER}.sum.XXXXXX")
-    if command -v sha256sum >/dev/null 2>&1 && curl --fail --silent --location \
-        --retry 2 --retry-delay 2 --connect-timeout 15 --max-time 30 \
-        -o "$sum_tmp" "${LAUNCHER_LATEST_URL}.sha256"; then
-        want=$(awk 'NR==1{print tolower($1)}' "$sum_tmp")
-        got=$(sha256sum "$tmp" | awk '{print $1}')
-        if [ "$want" != "$got" ]; then
-            rm -f "$tmp" "$sum_tmp"
-            warn "Latest launcher asset does not match its published checksum."
-            return 1
-        fi
+    if launcher_is_iran_hint "$role"; then
+        mirrors+=("$LAUNCHER_MIRROR_IR1" "$LAUNCHER_MIRROR_IR2" "$LAUNCHER_MIRROR_MAIN" "$LAUNCHER_MIRROR_BACKUP" "$LAUNCHER_MIRROR_GITHUB")
+    elif [ "$role" = "client" ]; then
+        mirrors+=("$LAUNCHER_MIRROR_MAIN" "$LAUNCHER_MIRROR_BACKUP" "$LAUNCHER_MIRROR_GITHUB" "$LAUNCHER_MIRROR_IR2" "$LAUNCHER_MIRROR_IR1")
     else
-        info "No launcher checksum published; relying on HTTPS and the format check."
+        mirrors+=("$LAUNCHER_MIRROR_MAIN" "$LAUNCHER_MIRROR_IR1" "$LAUNCHER_MIRROR_IR2" "$LAUNCHER_MIRROR_BACKUP" "$LAUNCHER_MIRROR_GITHUB")
     fi
-    rm -f "$sum_tmp"
 
-    chmod 0755 "$tmp"
-    if [ -f "$LAUNCHER" ] && cmp -s "$tmp" "$LAUNCHER"; then
-        rm -f "$tmp"
-        info "DaggerLauncher is already the latest published release."
+    tmp=$(mktemp "${LAUNCHER}.XXXXXX")
+    sum_tmp=$(mktemp "${LAUNCHER}.sum.XXXXXX")
+
+    for base in "${mirrors[@]}"; do
+        url="${base}/${LAUNCHER_ASSET}"
+        host=$(printf '%s' "$base" | sed -E 's#^https?://([^/:]+).*#\1#')
+        want=""
+        : > "$sum_tmp"
+        if launcher_curl_fetch "${url}.sha256" "$sum_tmp" 10; then
+            want=$(awk 'NR==1{print tolower($1)}' "$sum_tmp" 2>/dev/null)
+            case "$want" in
+                [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+                    if [ "${#want}" -ne 64 ]; then want=""; fi ;;
+                *) want="" ;;
+            esac
+            if [ -n "$cur_sha" ] && [ -n "$want" ] && [ "$cur_sha" = "$want" ] && [ -x "$LAUNCHER" ]; then
+                rm -f "$tmp" "$sum_tmp"
+                info "DaggerLauncher is already the latest published release (${host})."
+                return 0
+            fi
+        else
+            rc=$?
+            # Non-404 network/DNS/TLS failure: skip straight to next mirror without burning another timeout.
+            if [ "$rc" -ne 22 ]; then
+                continue
+            fi
+        fi
+
+        : > "$tmp"
+        if ! launcher_curl_fetch "$url" "$tmp" 90; then
+            continue
+        fi
+
+        size=$(wc -c < "$tmp" 2>/dev/null || echo 0)
+        magic=$(LC_ALL=C od -An -tx1 -N4 "$tmp" 2>/dev/null | tr -d ' \n')
+        if [ "$magic" != "7f454c46" ] || [ "$size" -lt 1048576 ]; then
+            warn "Launcher from ${host} is not a valid Linux ELF binary (size=${size}); trying next mirror..."
+            continue
+        fi
+
+        machine=$(LC_ALL=C od -An -tx1 -j18 -N2 "$tmp" 2>/dev/null | tr -d ' \n')
+        if [ "$machine" != "$LAUNCHER_ELF_MACHINE" ]; then
+            warn "Launcher from ${host} does not match ${LAUNCHER_ARCH}; trying next mirror..."
+            continue
+        fi
+
+        if [ -n "$want" ] && command -v sha256sum >/dev/null 2>&1; then
+            got=$(sha256sum "$tmp" | awk '{print tolower($1)}')
+            if [ "$want" != "$got" ]; then
+                warn "Launcher checksum mismatch on ${host}; trying next mirror..."
+                continue
+            fi
+        fi
+
+        chmod 0755 "$tmp"
+        rm -f "$sum_tmp"
+        if [ -f "$LAUNCHER" ] && cmp -s "$tmp" "$LAUNCHER"; then
+            rm -f "$tmp"
+            info "DaggerLauncher is already the latest published release (${host})."
+            return 0
+        fi
+        mv -f "$tmp" "$LAUNCHER"
+        info "Downloaded DaggerLauncher from ${host}."
         return 0
-    fi
-    mv -f "$tmp" "$LAUNCHER"
-    return 0
+    done
+
+    rm -f "$tmp" "$sum_tmp"
+    return 1
 }
 
 # Services pinned to a core older than this installer supports (printed as "name version").
@@ -916,9 +1001,9 @@ warn_old_pinned_services() {
 }
 
 ensure_launcher() {
-    local role="$1"
+    local role="${1:-}"
     info "Checking the latest DaggerLauncher release (${LAUNCHER_ARCH:-unsupported architecture})..."
-    if download_latest_launcher; then
+    if download_latest_launcher "$role"; then
         ok "DaggerLauncher ready : ${LAUNCHER}"
         warn_old_pinned_services
         return 0
@@ -934,7 +1019,7 @@ update_launcher() {
     hr "Update Launcher"
     echo ""
 
-    step "Downloading latest DaggerLauncher from GitHub..."
+    step "Downloading latest DaggerLauncher..."
     if ! download_latest_launcher; then
         error "Download failed -- check network/DNS. ${LAUNCHER} was left untouched."
     fi
@@ -1657,32 +1742,65 @@ MP_PORT=""
 MP_EXTRAS=""
 
 setup_autotunnel_ports() {
-    local base_port="${1:-8443}" p2 p3 keep
+    local base_port="${1:-8443}" preset keep tr_list extras="" cur_p next_p p_list=""
     MP_MODE="smart_sticky"
-    p2=$((base_port + 1000))
-    [ "$p2" -gt 55000 ] && p2=$((base_port - 1000))
-    [ "$p2" -lt 2000 ] && p2=9443
-    p3=$((p2 + 1000))
-    [ "$p3" -gt 58000 ] && p3=$((base_port - 2000))
-    [ "$p3" -lt 2000 ] && p3=10443
     echo ""
-    info "AutoTunnel paths: tlsx:${base_port} + quantum:${p2} + nova:${p3}"
+    echo -e "  ${BOLD}AutoTunnel Profile${NC}  ${DIM}(match on both servers; supports multiple AutoTunnels per server)${NC}"
+    echo "    1) Balanced 5-path      (recommended: tlsx + xhttp + ws + quantum + nova)"
+    echo "    2) Datacenter-Safe 4    (TCP/HTTP only, zero raw/UDP: tlsx + xhttp + ws + http)"
+    echo "    3) Lite 3-path          (low RAM/CPU: tlsx + xhttp + quantum)"
+    echo "    4) Classic 3-path       (tlsx + quantum + nova)"
+    echo ""
+    ask preset "Profile" "1"
+    case "${preset,,}" in
+        2|safe|safe_tcp) tr_list="xhttp ws http" ;;
+        3|lite)          tr_list="xhttp quantum" ;;
+        4|classic)       tr_list="quantum nova" ;;
+        *)               tr_list="xhttp ws quantum nova" ;;
+    esac
+
+    cur_p="$base_port"
+    local step=400
+    local raw_used=0
+    local t
+    for t in $tr_list; do
+        next_p=$((cur_p + step))
+        [ "$next_p" -gt 58000 ] && next_p=$((16000 + raw_used * 500))
+        [ "$next_p" -lt 2000 ] && next_p=$((9443 + raw_used * 500))
+        # Avoid currently listening ports and existing /etc/DaggerConnect configs when creating 2nd/3rd AutoTunnels.
+        while ss -tuln 2>/dev/null | grep -qE ":${next_p}\b" || grep -qE ":${next_p}\"" /etc/DaggerConnect/*.json 2>/dev/null; do
+            next_p=$((next_p + 400))
+            [ "$next_p" -gt 60000 ] && next_p=18000
+        done
+        cur_p="$next_p"
+        raw_used=$((raw_used + 1))
+        [ -n "$extras" ] && extras="${extras},"
+        extras="${extras}${t}:${next_p}"
+        p_list="${p_list} + ${t}:${next_p}"
+    done
+    echo ""
+    info "AutoTunnel paths: tlsx:${base_port}${p_list}"
     ask keep "Use these ports on both servers? (y/n)" "y"
     if [ "${keep,,}" = "n" ] || [ "${keep,,}" = "no" ]; then
-        while true; do
-            ask_num_range p2 "Quantum port" "$p2" 1 65535
-            [ "$p2" != "$base_port" ] && break
-            warn "Must differ from primary port (${base_port})."
-        done
-        while true; do
-            ask_num_range p3 "Nova port" "$p3" 1 65535
-            [ "$p3" != "$base_port" ] && [ "$p3" != "$p2" ] && break
-            warn "Must differ from ${base_port} and ${p2}."
+        extras=""
+        local custom_p prev_ports=" ${base_port} "
+        for t in $tr_list; do
+            local def_p=$((base_port + 400))
+            while [[ "$prev_ports" == *" ${def_p} "* ]]; do def_p=$((def_p + 400)); done
+            while true; do
+                ask_num_range custom_p "${t} port" "$def_p" 1 65535
+                [[ "$prev_ports" != *" ${custom_p} "* ]] && break
+                warn "Port ${custom_p} already chosen in this AutoTunnel."
+            done
+            prev_ports="${prev_ports}${custom_p} "
+            [ -n "$extras" ] && extras="${extras},"
+            extras="${extras}${t}:${custom_p}"
         done
     fi
-    MP_BACKUP="quantum"
-    MP_PORT="$p2"
-    MP_EXTRAS="quantum:${p2},nova:${p3}"
+    MP_EXTRAS="$extras"
+    MP_BACKUP="${extras%%:*}"
+    local first_pair="${extras%%,*}"
+    MP_PORT="${first_pair#*:}"
 }
 
 pick_extra_transport() {
@@ -1812,6 +1930,8 @@ for ex_tr, _ in extra_list:
     elif ex_tr == "xhttp" and "xhttp" not in doc:
         doc["xhttp"] = {"mode": "packet-up", "path": "/"}
 
+mp_group = "mp_" + os.path.splitext(os.path.basename(path))[0]
+lean_standby = 1 if len(extra_list) >= 3 else 2
 entries = []
 if role == "server":
     l0 = doc["listeners"][0]
@@ -1819,18 +1939,18 @@ if role == "server":
     l0["id"] = "path1"
     l0["priority"] = 1
     l0["weight"] = 100
-    l0["failover_group"] = "mp1"
+    l0["failover_group"] = mp_group
     entries.append({"id": "path1", "transport": tr1, "addr": l0["addr"], "priority": 1, "weight": 100, "enabled": True, "role": "primary"})
     for idx, (ex_tr, ex_port) in enumerate(extra_list, start=2):
         pid = f"path{idx}"
         l_ex = {"id": pid, "addr": f"0.0.0.0:{ex_port}", "transport": ex_tr,
-                "priority": idx, "weight": 100, "failover_group": "mp1"}
+                "priority": idx, "weight": 100, "failover_group": mp_group}
         if l0.get("direction") == "direct":
             l_ex["direction"] = "direct"
             if direct_target and ":" in direct_target:
                 dip = direct_target.rsplit(":", 1)[0]
                 l_ex["target_addr"] = f"{dip}:{ex_port}"
-            l_ex["connection_pool"] = 2 if mp_mode in ("smart_sticky", "active_backup") else min(int(l0.get("connection_pool", 6)), 4)
+            l_ex["connection_pool"] = lean_standby if mp_mode in ("smart_sticky", "active_backup") else min(int(l0.get("connection_pool", 6)), 4)
         doc["listeners"].append(l_ex)
         entries.append({"id": pid, "transport": ex_tr, "addr": l_ex["addr"], "priority": idx, "weight": 100, "enabled": True, "role": "backup"})
 else:
@@ -1843,7 +1963,7 @@ else:
     host = srv_ip or p0.get("addr", "").rsplit(":", 1)[0]
     entries.append({"id": "path1", "transport": tr1, "addr": p0["addr"], "priority": 1, "weight": 100, "enabled": True, "role": "primary"})
     base_pool = int(p0.get("connection_pool", 6))
-    backup_pool = 2 if mp_mode in ("smart_sticky", "active_backup") else min(base_pool, 4)
+    backup_pool = lean_standby if mp_mode in ("smart_sticky", "active_backup") else min(base_pool, 4)
     for idx, (ex_tr, ex_port) in enumerate(extra_list, start=2):
         pid = f"path{idx}"
         p_ex = {"id": pid, "transport": ex_tr, "addr": f"{host}:{ex_port}",
@@ -1860,7 +1980,7 @@ mp_block = {
     "enabled": True,
     "mode": mp_mode,
     "direct": {
-        "name": "mp1",
+        "name": mp_group,
         "direction": "both",
         "mode": mp_mode,
         "entries": entries,
